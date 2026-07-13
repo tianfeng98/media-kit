@@ -4,6 +4,7 @@
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
@@ -186,6 +187,7 @@ class NativePlayer extends PlatformPlayer {
 
       // Enter paused state.
       await _setPropertyFlag('pause', true);
+      await _setPropertyDouble('cache-pause-wait', 1.0);
 
       if (playlist.any((media) => media.uri.startsWith('fd://'))) {
         // The fd:// scheme is used to reference content:// URIs on Android.
@@ -223,8 +225,19 @@ class NativePlayer extends PlatformPlayer {
         });
       }
 
+      // Jump to the specified [index] before exiting paused state so buffering
+      // targets the correct media when opening a [Playlist].
+      await _setPropertyInt64('playlist-pos', index);
+
       // If [play] is `true`, then exit paused state.
       if (play) {
+        final initialBuffer = await _waitForConfiguredInitialBuffer();
+        if (initialBuffer > Duration.zero) {
+          await _setPropertyDouble(
+            'cache-pause-wait',
+            initialBuffer.inMicroseconds / Duration.microsecondsPerSecond,
+          );
+        }
         isPlayingStateChangeAllowed = true;
         await _setPropertyFlag('pause', false);
         state = state.copyWith(playing: true);
@@ -232,9 +245,6 @@ class NativePlayer extends PlatformPlayer {
           playingController.add(true);
         }
       }
-
-      // Jump to the specified [index] (in both cases either [play] is `true` or `false`).
-      await _setPropertyInt64('playlist-pos', index);
     }
 
     if (synchronized) {
@@ -2466,6 +2476,7 @@ class NativePlayer extends PlatformPlayer {
         'dither': 'no',
         'cache': 'yes',
         'cache-on-disk': 'yes',
+        'cache-pause-initial': 'yes',
         'hr-seek': 'yes',
         'hr-seek-framedrop': 'no',
         'correct-downscaling': 'no',
@@ -2703,6 +2714,63 @@ class NativePlayer extends PlatformPlayer {
     pointers.forEach(calloc.free);
   }
 
+  Future<Duration> _waitForConfiguredInitialBuffer() async {
+    if (configuration.bufferSize <= 0) {
+      return Duration.zero;
+    }
+
+    while (!disposed) {
+      final cacheState = _parseDemuxerCacheState(
+        await getProperty(
+          'demuxer-cache-state',
+          waitForInitialization: false,
+        ),
+      );
+      if (cacheState != null) {
+        if (cacheState.forwardBytes >= configuration.bufferSize ||
+            cacheState.eofCached) {
+          return cacheState.cacheEnd;
+        }
+        final cacheIdle = await getProperty(
+          'demuxer-cache-idle',
+          waitForInitialization: false,
+        );
+        if (cacheIdle == 'yes' && cacheState.cacheEnd > Duration.zero) {
+          return cacheState.cacheEnd;
+        }
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    return Duration.zero;
+  }
+
+  _DemuxerCacheState? _parseDemuxerCacheState(String data) {
+    if (data.isEmpty) {
+      return null;
+    }
+
+    try {
+      final json = jsonDecode(data);
+      if (json is! Map) {
+        return null;
+      }
+
+      final forwardBytes = (json['fw-bytes'] as num?)?.toInt() ?? 0;
+      final cacheEnd = Duration(
+        microseconds:
+            (((json['cache-end'] as num?) ?? 0).toDouble() * 1e6).round(),
+      );
+
+      return _DemuxerCacheState(
+        forwardBytes: forwardBytes,
+        cacheEnd: cacheEnd,
+        eofCached: json['eof-cached'] == true,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   String _sanitizeUri(String uri) {
     // Append \\?\ prefix on Windows to support long file paths.
     final parser = URIParser(uri);
@@ -2800,6 +2868,18 @@ class _ScreenshotData {
     this.format,
     this.includeLibassSubtitles,
   );
+}
+
+class _DemuxerCacheState {
+  final int forwardBytes;
+  final Duration cacheEnd;
+  final bool eofCached;
+
+  const _DemuxerCacheState({
+    required this.forwardBytes,
+    required this.cacheEnd,
+    required this.eofCached,
+  });
 }
 
 Uint8List? _screenshot(_ScreenshotData data) {
