@@ -503,6 +503,8 @@ class PlayerConfiguration {
   final MPVLogLevel logLevel;
 
   /// Sets the demuxer cache size (in bytes) for native backend.
+  /// Playback waits for this cache target to be filled before starting, and
+  /// the resulting buffered duration is reused as the rebuffering target.
   ///
   /// Default: `32` MB or `32 * 1024 * 1024` bytes.
   final int bufferSize;
